@@ -303,13 +303,16 @@ elif st.session_state.page == 'Review':
                 for detail in details:
                     st.write(detail)
         groups = list(pd.DataFrame(rows).groupby(['Municipality','Page','Race'], sort=False)) if rows else []
-        selected_race = None
-        if groups:
-            selected_race = st.selectbox('Select race to review', list(range(len(groups))),
-                format_func=lambda i: f'{groups[i][0][2]} — {groups[i][0][0]} · Page {groups[i][0][1]}',
-                key=f"race_select_{report['id']}")
-        source_page = int(groups[selected_race][0][1]) if selected_race is not None else 1
         left,right = st.columns([1,1.2])
+        # Render the selector first so the left preview uses the current race.
+        with right:
+            st.subheader('Verify Extracted Results')
+            selected_race = None
+            if groups:
+                selected_race = st.selectbox('Select race', list(range(len(groups))),
+                    format_func=lambda i: f'{groups[i][0][2]} — {groups[i][0][0]} · Page {groups[i][0][1]}',
+                    key=f"race_select_{report['id']}")
+        source_page = int(groups[selected_race][0][1]) if selected_race is not None else 1
         with left:
             with st.container(border=True):
                 st.subheader('Original source document')
@@ -319,7 +322,7 @@ elif st.session_state.page == 'Review':
                     count = get_page_count(pdf)
                     a,b = st.columns(2)
                     with a:
-                        p = st.number_input('Page',1,count,min(source_page,count),key=f"page_{report['id']}_{selected_race}")
+                        p = st.number_input('Page',1,count,min(source_page,count),key=f"page_{report['id']}_{selected_race}_{source_page}")
                     with b:
                         zoom = st.selectbox('Resolution',[1.5,2.0,3.0,4.0],index=1)
                     st.image(render_pdf(pdf,page_number=p-1,zoom=zoom),use_container_width=True)
@@ -327,7 +330,6 @@ elif st.session_state.page == 'Review':
                     st.error(f'Source unavailable: {exc}')
         with right:
             with st.container(border=True):
-                st.subheader('Verify Extracted Results')
                 st.caption('Compare each extracted row with the original source.')
                 st.caption('Review every source page for missing or misaligned rows.')
                 if rows:
@@ -343,7 +345,6 @@ elif st.session_state.page == 'Review':
                         if i != selected_race:
                             continue
                         with st.container(border=True):
-                            st.markdown(f'**{race}**')
                             st.caption(f'{municipality} · Source page {page}' + (f" · {group.iloc[0]['County']}" if 'County' in group else ''))
                             display = group[['Candidate','Votes']].reset_index(drop=True)
                             st.dataframe(display, hide_index=True, use_container_width=True)
@@ -408,3 +409,4 @@ else:
 
 st.divider()
 st.caption('Development prototype · Upload, extract and review only. All vote entry and submission remain in 1848.')
+
