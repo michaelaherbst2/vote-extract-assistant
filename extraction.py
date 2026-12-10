@@ -184,3 +184,32 @@ def structure_results(extracted_text):
             current_race = None
 
     return results
+
+import pymupdf
+
+
+def detect_document_type(pdf_bytes):
+
+    pages = []
+
+    with pymupdf.open(
+        stream=pdf_bytes,
+        filetype="pdf"
+    ) as document:
+
+        for index, page in enumerate(document):
+
+            text = page.get_text().strip()
+            has_images = bool(page.get_images())
+
+            if len(text) < 100 or has_images:
+                method = "local_ai"
+            else:
+                method = "digital_pdf"
+
+            pages.append({
+                "page": index + 1,
+                "method": method
+            })
+
+    return pages

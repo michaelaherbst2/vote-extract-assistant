@@ -6,8 +6,9 @@ from html import escape
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageOps
-from database import initialize_database, save_report, get_reports, get_report, claim_report, verify_report
+from database import initialize_database, save_report, get_reports, get_report, claim_report, verify_report, find_duplicate
 from extraction import render_pdf, get_page_count, extract_document
+from handwriting import recognize_pages
 
 def structure_results(pdf_bytes):
     import fitz
@@ -47,6 +48,37 @@ def structure_results(pdf_bytes):
                             # A recognized heading or blank row ends it.
                             continue
     return rows
+
+def hybrid_results(report, progress=None, retry=False):
+    import json, hashlib, os, tempfile
+    import pymupdf
+    pdf = Path(report['filepath']).read_bytes()
+    cache = Path(report['filepath']).with_suffix('.hybrid-v1.json')
+    digest = hashlib.sha256(pdf).hexdigest()
+    if cache.exists() and not retry:
+        try:
+            saved = json.loads(cache.read_text())
+            if saved['digest'] == digest:
+                return saved['rows'], saved['issues'], saved['vision_used']
+        except (ValueError, KeyError, OSError):
+            pass
+    native = structure_results(pdf)
+    with pymupdf.open(stream=pdf,filetype='pdf') as doc:
+        # Use existing digital parser only on pages with recognized rows and no embedded images.
+        scan = [i for i,page in enumerate(doc,1) if not any(r['Page']==i for r in native) or page.get_images()]
+    rows = [r for r in native if r['Page'] not in scan]
+    issues = []
+    if scan:
+        recognized, issues = recognize_pages(pdf, page_numbers=scan, progress=progress)
+        rows.extend(recognized)
+    rows.sort(key=lambda r:r['Page'])
+    result = dict(digest=digest,rows=rows,issues=issues,vision_used=bool(scan))
+    with tempfile.NamedTemporaryFile(mode='w',dir=cache.parent,delete=False) as f:
+        json.dump(result,f)
+        temp = f.name
+    os.replace(temp,cache)
+    return rows,issues,bool(scan)
+
 
 st.set_page_config(page_title='AP Vote Extract Assistant', layout='wide', initial_sidebar_state='collapsed')
 initialize_database()
@@ -157,6 +189,8 @@ if st.session_state.page == 'Upload':
     workflow(1)
     if 'upload_success' in st.session_state:
         st.success(st.session_state.pop('upload_success'))
+    if 'duplicate_notice' in st.session_state:
+        st.warning(st.session_state.pop('duplicate_notice'))
     df = roster()
     with st.container(border=True):
         a,b = st.columns(2)
@@ -186,12 +220,18 @@ if st.session_state.page == 'Upload':
                 digest = hashlib.sha256(source.getvalue()).hexdigest()
                 confirmed = st.checkbox('I confirm this is the correct source document for the selected county.',key=f'confirm_{key}_{digest}')
                 if st.button('Send for extraction',type='primary',disabled=not (ru and username and confirmed),key=f'send_{key}'):
-                    with st.spinner('Extracting and saving report…'):
-                        text = extract_document(pdf,use_ocr=True)
-                        rid = save_report(state=state,reporting_unit=ru,uploaded_by=username,filename=source.name,file_bytes=pdf,form_type=form_type,extracted_text=text)
+                    rid = find_duplicate(state, ru, digest)
+                    created = False
+                    if rid is None:
+                        with st.spinner('Extracting and saving report…'):
+                            text = extract_document(pdf,use_ocr=False)
+                            rid, created = save_report(state=state,reporting_unit=ru,uploaded_by=username,filename=source.name,file_bytes=pdf,form_type=form_type,extracted_text=text,source_hash=digest)
                     st.session_state.selected_report = rid
                     st.session_state.upload_version += 1
-                    st.session_state.upload_success = 'Report received. It is available in the operator queue.'
+                    if created:
+                        st.session_state.upload_success = 'Report received. It is available in the operator queue.'
+                    else:
+                        st.session_state.duplicate_notice = 'Report already received for this county. No duplicate was saved.'
                     st.rerun()
             except Exception as exc:
                 st.error(f'Unable to process document: {exc}')
@@ -219,11 +259,24 @@ elif st.session_state.page == 'Review':
                     st.warning('Report already claimed. Refresh the queue.')
         st.caption(f"Uploaded by {report['uploaded_by']} · Assigned to {report['assigned_to'] or 'Unassigned'} · {report['status']}")
         text = report['extracted_text'] or ''
+        retry = st.button('Retry extraction', key=f"retry_{report['id']}")
+        progress_bar = st.empty()
+        def update_progress(done,total):
+            progress_bar.progress(done/total, text=f'Local recognition: {done} of {total} scanned pages complete')
         try:
-            rows = structure_results(Path(report['filepath']).read_bytes())
+            rows, issues, vision_used = hybrid_results(report, update_progress, retry)
         except Exception as exc:
-            rows = []
-            st.error(f'Structured extraction unavailable: {exc}')
+            rows, issues, vision_used = [], [str(exc)], True
+        progress_bar.empty()
+        for issue in issues:
+            st.warning(issue)
+        if vision_used:
+            st.warning('Experimental local AI results saved with the source. Final verification is disabled for these reports.')
+            counties = sorted({r.get('County','Unknown') for r in rows if 'County' in r})
+            if counties:
+                st.info('Counties recognized: ' + ', '.join(counties))
+            if any(c.lower().removesuffix(' county').strip() != report['reporting_unit'].lower().removesuffix(' county').strip() for c in counties):
+                st.error('County mismatch or multiple counties detected. Do not combine these results.')
         groups = list(pd.DataFrame(rows).groupby(['Municipality','Page','Race'], sort=False)) if rows else []
         selected_race = None
         if groups:
@@ -264,12 +317,15 @@ elif st.session_state.page == 'Review':
                             continue
                         with st.container(border=True):
                             st.markdown(f'**{race}**')
-                            st.caption(f'{municipality} · Source page {page}')
+                            st.caption(f'{municipality} · Source page {page}' + (f" · {group.iloc[0]['County']}" if 'County' in group else ''))
                             display = group[['Candidate','Votes']].reset_index(drop=True)
                             st.dataframe(display, hide_index=True, use_container_width=True)
                             blank = group['Candidate'].str.upper().eq('BLANK')
                             blank_label = f"{group.loc[blank,'Votes'].sum():,}" if blank.any() else "Not extracted"
-                            st.caption(f"Extracted candidate votes: {group.loc[~blank,'Votes'].sum():,} · Blank: {blank_label}")
+                            if group['Votes'].isna().any():
+                                st.warning('Unreadable vote values present; totals withheld.')
+                            else:
+                                st.caption(f"Extracted candidate votes: {group.loc[~blank,'Votes'].sum():,} · Blank: {blank_label}")
                             if not blank.any():
                                 st.warning('No blank row extracted. Check the source for missing rows; do not assume zero.')
                             if blank.sum() > 1:
@@ -284,7 +340,7 @@ elif st.session_state.page == 'Review':
                 elif report['status'] == 'In review' and report['assigned_to'] == username and username and role in ('Operator', 'Supervisor'):
                     st.caption('Review every race and source page, not just the selected race. Do not approve missing, incorrect or misassigned results.')
                     confirmed = st.checkbox('I compared all extracted races, candidates and vote totals against every source page and confirmed the extraction is complete and accurate.', key=f"confirm_all_{report['id']}")
-                    if st.button('Mark as verified', type='primary', disabled=not (confirmed and rows), key=f"verify_{report['id']}"):
+                    if st.button('Mark as verified', type='primary', disabled=not (confirmed and rows and not vision_used and not issues and all(r["Votes"] is not None for r in rows)), key=f"verify_{report['id']}"):
                         if verify_report(report['id'], username, 'Operator confirmed all source pages and extracted results.'):
                             st.rerun()
                         else:
