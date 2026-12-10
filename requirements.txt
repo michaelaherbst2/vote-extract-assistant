@@ -1,0 +1,6 @@
+
+streamlit
+pymupdf
+pandas
+pillow
+pytesseract
