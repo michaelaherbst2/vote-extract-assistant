@@ -77,3 +77,24 @@ def verify_report(report_id, operator, notes):
 def get_statistics():
     reports = get_reports()
     return dict(total=len(reports), pending=sum(r['status']=='Needs verification' for r in reports), in_review=sum(r['status']=='In review' for r in reports), verified=sum(r['status']=='Verified' for r in reports))
+
+
+def reopen_report(report_id, operator):
+    with connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute("SELECT * FROM reports WHERE id=? AND status='Verified'", (report_id,)).fetchone()
+        if not row:
+            return False
+        conn.execute('CREATE TABLE IF NOT EXISTS report_events (report_id TEXT, action TEXT, actor TEXT, occurred_at TEXT, previous_status TEXT, previous_verified_by TEXT, previous_verified_at TEXT, previous_notes TEXT)')
+        conn.execute('INSERT INTO report_events VALUES (?,?,?,?,?,?,?,?)', (report_id,'Reopened',operator,timestamp(),row['status'],row['verified_by'],row['verified_at'],row['notes']))
+        return conn.execute("UPDATE reports SET status='Needs verification', assigned_to=NULL, verified_by=NULL, verified_at=NULL, notes=NULL WHERE id=?", (report_id,)).rowcount == 1
+
+def archive_report(report_id, operator):
+    with connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute("SELECT * FROM reports WHERE id=? AND status='Needs verification'", (report_id,)).fetchone()
+        if not row:
+            return False
+        conn.execute('CREATE TABLE IF NOT EXISTS report_events (report_id TEXT, action TEXT, actor TEXT, occurred_at TEXT, previous_status TEXT, previous_verified_by TEXT, previous_verified_at TEXT, previous_notes TEXT)')
+        conn.execute('INSERT INTO report_events VALUES (?,?,?,?,?,?,?,?)', (report_id,'Archived',operator,timestamp(),row['status'],row['verified_by'],row['verified_at'],row['notes']))
+        return conn.execute("UPDATE reports SET status='Archived' WHERE id=?", (report_id,)).rowcount == 1
